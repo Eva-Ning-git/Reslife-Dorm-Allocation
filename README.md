@@ -1,3 +1,44 @@
+# Reslife Dorm Allocation Manual
+
+Run `build_prefs.py` first and then run gale-shapley algorithm
+
+Basically, the process is as followed:
+- First, run build_prefs.py to generate the similarity coefficiency for each student. (see `pairwise_similarity.csv`)
+ &nbsp;
+  ![style/similarity_coefficient.png](style/similarity_coefficient.png)
+ &nbsp;
+- Students are automatically divided into 2 random groups and pairs with each other while running the Gale-Shapley algorithm. This algorithm ensures all students get paired in a stable and fair way --- which means no student want to change with each other. (Doesn't mean everyone get the 100% similar roommate, but to view globally, changing any one pair will just make the other group even more dissatisfied)
+  &nbsp;
+  In `logs.log`, there is preferences list for all students.
+ &nbsp;
+  ![alt text](style/list.png){:height="40%" width="40%"}
+   &nbsp;
+  And matching result:
+   &nbsp;
+  ![style/result.png](style/result.png){:height="30%" width="30%"}
+
+
+```bash
+# run build-prefs
+pdm run python tools/build_prefs.py \
+  --input realdata.csv \
+  --name-col DummyID \
+  --out-config config/config.yaml \
+  --out-sim logs/pairwise_similarity.csv
+
+# run gale-shapley
+pdm run python -m gale_shapley
+```
+### Reminder
+- `realdata.csv` is not contained in this repo because of confidentity.
+
+
+ &nbsp;
+ &nbsp;
+ &nbsp;
+
+
+## Following is the Gale-Shapley Algorithm README
 <div align="center">
 
 <img src=./style/Gale-Shapley-Implementation.png width="800">
