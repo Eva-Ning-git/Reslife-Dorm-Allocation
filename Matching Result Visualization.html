@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Roommate Matcher (Compute + Free Swap + Export)</title>
+  <!-- Tailwind for UI -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- PapaParse for CSV parsing -->
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <style>
+    .chip-selected { outline: 2px solid rgb(79 70 229); box-shadow: 0 0 0 4px rgba(79,70,229,.15);} 
+  </style>
+</head>
+<body class="bg-gray-50 text-gray-900">
+  <header class="sticky top-0 z-30 bg-white/80 backdrop-blur border-b border-gray-200">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+      <h1 class="text-xl font-semibold">Roommate Matcher</h1>
+      <div class="ml-auto flex flex-wrap items-center gap-2">
+        <label class="px-3 py-2 rounded-xl bg-gray-900 text-white cursor-pointer shadow hover:shadow-md">
+          <input id="fileInput" type="file" accept=".csv" class="hidden" />
+          Import CSV
+        </label>
+        <button id="computeBtn" class="px-3 py-2 rounded-xl bg-indigo-600 text-white disabled:opacity-50" disabled>
+          Compute Matches
+        </button>
+        <button id="exportBtn" class="px-3 py-2 rounded-xl bg-indigo-600 text-white disabled:opacity-50" disabled>
+          Export Result (CSV)
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 py-6">
+    <div id="tips" class="mb-4 p-4 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 text-sm leading-relaxed">
+      Import a survey CSV (like <code>realdata.csv</code>) and click <b>Compute Matches</b>. You can also import an existing pairs CSV with
+      columns <code>A_ID</code>, <code>B_ID</code>, <code>Score</code> to view & edit.
+      <br/>Free Swap: select <b>any two students across any two pairs</b> to make pairs (A–C) and (B–D).
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4 items-center">
+      <div class="md:col-span-2 flex items-center gap-2">
+        <input id="searchInput" placeholder="Search A_ID / B_ID ..." class="w-full px-3 py-2 rounded-xl border border-gray-200" />
+        <button id="clearSearch" class="px-3 py-2 rounded-xl bg-gray-100">Clear</button>
+      </div>
+      <div class="flex items-center gap-2 justify-start md:justify-end text-sm">
+        <label class="flex items-center gap-2 px-3 py-2 rounded-xl bg-gray-100">
+          <input id="improveToggle" type="checkbox" class="scale-110" checked />
+          <span>Improve with 2‑opt</span>
+        </label>
+        <label class="flex items-center gap-2 px-3 py-2 rounded-xl bg-gray-100">
+          <input id="recalcAfterSwap" type="checkbox" class="scale-110" checked />
+          <span>Re‑score after Swap</span>
+        </label>
+      </div>
+    </div>
+
+    <div id="cards" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"></div>
+    <div id="summary" class="mt-6 text-sm text-gray-600"></div>
+  </main>
+
+  <script>
+    // ------------- State -------------
+    let surveyRows = [];     // original survey rows
+    let features = [];       // normalized features
+    let pairs = [];          // [{A_ID, B_ID, Score}]
+    let selection = [];      // [{pairIdx, which:'A'|'B'}]
+    let filterText = "";
+    let loadedType = null;   // 'survey' | 'pairs'
+
+    const byId = (id) => document.getElementById(id);
+    const setTips = (msg) => { const el = byId('tips'); el.textContent = msg; };
+    const round2 = (x) => Math.round((Number(x)||0)*100)/100;
+    const totalScore = () => pairs.reduce((acc, r) => acc + (Number(r.Score)||0), 0);
+
+    // ------------- Import CSV -------------
+    byId('fileInput').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      Papa.parse(file, {
+        header: true,
+        skipEmptyLines: true,
+        complete: (res) => {
+          const rows = res.data;
+          if (!rows.length) { setTips('Empty CSV.'); return; }
+          const cols = Object.keys(rows[0]).map(s => s.trim());
+          const isPairs = cols.includes('A_ID') && cols.includes('B_ID');
+          if (isPairs) {
+            loadedType = 'pairs';
+            pairs = rows.map(r => ({ A_ID: String(r.A_ID||'').trim(), B_ID: String(r.B_ID||'').trim(), Score: Number(r.Score||0) }))
+                        .filter(r => r.A_ID && r.B_ID);
+            features = []; surveyRows = [];
+            byId('computeBtn').disabled = true;
+            byId('exportBtn').disabled = pairs.length === 0;
+            setTips('Loaded an existing pairs CSV. You can free‑swap, search and export.');
+            render();
+          } else {
+            loadedType = 'survey';
+            surveyRows = rows; features = normalizeFeatures(rows); pairs = [];
+            byId('computeBtn').disabled = features.length < 2;
+            byId('exportBtn').disabled = true;
+            setTips('Survey CSV loaded. Click “Compute Matches” to generate pairings.');
+            render();
+          }
+        }
+      });
+    });
+
+    // ------------- Feature extraction (tailored to realdata.csv) -------------
+    function normStr(x){ return (x ?? '').toString().trim().toLowerCase(); }
+    function cleanChoice(x){ let s=(x??'').toString().trim(); s=s.replace('I plan on going to bed:',''); s=s.replace('I prefer the room to be this type of space:',''); s=s.replace('I am considered to be a:',''); s=s.replace('I am considered:',''); return s.replace(/\s+/g,' ').trim(); }
+    function bedBucket(x){ const s=cleanChoice(x).toLowerCase(); if(s.includes('after 1 am')||s.includes('after 1am')) return 'late'; if(s.includes('before 11')) return 'early'; return 'mid'; }
+    function spaceBucket(x){ const s=cleanChoice(x).toLowerCase(); if(s.includes('study')) return 'study'; if(s.includes('social')) return 'social'; return 'balanced'; }
+    function personaBucket(x){ const s=cleanChoice(x).toLowerCase(); if(s.includes('private')) return 'private'; if(s.includes('social')) return 'social'; return 'balanced'; }
+    function tidyBucket(x){ const s=cleanChoice(x).toLowerCase(); if(s.includes('tidier')) return 'tidy'; if(s.includes('messier')) return 'messy'; return 'normal'; }
+    function boolBucket(x){ const s=(x??'').toString().trim().toLowerCase(); if(['yes','y','true','1'].includes(s)) return true; if(['no','n','false','0'].includes(s)) return false; if(s.includes('no pref')||s==='') return null; if(s.includes('yes')) return true; if(s.includes('no')) return false; return null; }
+
+    function normalizeFeatures(rows){
+      const out=[];
+      for(const r of rows){
+        const o={
+          id: (r['DummyID']??r['ID']??'').toString().trim(),
+          floor_type: normStr(r['Preferred Floor Type']),
+          court1: normStr(r['Courtyard Preference 1']),
+          court2: normStr(r['Courtyard Preference 2']),
+          room1: normStr(r['Room Type Preference 1']),
+          room2: normStr(r['Room Type Preference 2']),
+          non_openable_ok: boolBucket(r['Are you open to living in a room with a non-openable window?']),
+          smoker: boolBucket(r['I am a smoker']),
+          bedtime: bedBucket(r['I plan on going to bed:  (NO) before 11 PM, (YES) after 1 AM, (No Pref) between 11 PM and 1 AM']),
+          wake_early: boolBucket(r['I plan on waking up before 8 AM']),
+          space: spaceBucket(r['I prefer the room to be this type of space:  (NO) social, (YES) study, (No Pref) balanced']),
+          persona: personaBucket(r['I am considered to be a: (NO) social, (YES) private, (No Pref) balanced person']),
+          tidy: tidyBucket(r['I am considered:  (NO) messier than most, (YES) tidier than most, (No Pref) normal tidy/messy person'])
+        };
+        if(o.id) out.push(o);
+      }
+      return out;
+    }
+
+    // ------------- Scoring -------------
+    function scorePair(a,b){
+      if(!a||!b) return 0;
+      let s=0;
+      if(a.smoker===true && b.smoker===false) s-=3;
+      if(b.smoker===true && a.smoker===false) s-=3;
+      if(a.bedtime===b.bedtime) s+=2;
+      if(a.wake_early!=null && a.wake_early===b.wake_early) s+=1;
+      if(a.space===b.space) s+=1;
+      if(a.persona===b.persona) s+=1;
+      if(a.tidy===b.tidy) s+=1;
+      if(a.court1 && a.court1===b.court1) s+=1;
+      if(a.room1  && a.room1===b.room1 ) s+=1;
+      if(a.court1 && a.court1===b.court2) s+=0.5;
+      if(b.court1 && b.court1===a.court2) s+=0.5;
+      if(a.room1  && a.room1===b.room2 ) s+=0.5;
+      if(b.room1  && b.room1===a.room2 ) s+=0.5;
+      if(a.non_openable_ok===b.non_openable_ok && a.non_openable_ok!=null) s+=0.5;
+      return s;
+    }
+
+    // ------------- Matching: Greedy + 2-opt improvement -------------
+    function greedyMatch(F){
+      const unmatched=new Set(F.map((_,i)=>i));
+      const res=[];
+      const buckets={};
+      F.forEach((rec,idx)=>{ const key=`${rec.bedtime}|${rec.smoker}`; (buckets[key] ||= []).push(idx); });
+      const poolFor=(i)=>{ const a=F[i]; const keys=[`${a.bedtime}|${a.smoker}`,`${a.bedtime}|null`,`mid|${a.smoker}`,`mid|null`]; const acc=[]; for(const k of keys){ if(buckets[k]) acc.push(...buckets[k]); } return [...new Set(acc)].filter(j=>j!==i); };
+      while(unmatched.size>1){
+        const i=unmatched.values().next().value;
+        let bestJ=null, bestS=-1e9;
+        for(const j of poolFor(i)){
+          if(!unmatched.has(j)) continue;
+          const s=scorePair(F[i],F[j]);
+          if(s>bestS){ bestS=s; bestJ=j; }
+        }
+        if(bestJ==null){ const r=[...unmatched].filter(x=>x!==i); bestJ=r[0]; bestS=scorePair(F[i],F[bestJ]); }
+        res.push({A_ID:F[i].id, B_ID:F[bestJ].id, Score: round2(bestS)});
+        unmatched.delete(i); unmatched.delete(bestJ);
+      }
+      return res;
+    }
+
+    function twoOptImprove(pairs,F,maxPasses=3){
+      if(pairs.length<2) return pairs;
+      const M=new Map(F.map(o=>[o.id,o]));
+      const S=(x,y)=>scorePair(M.get(x),M.get(y));
+      let improved=true, pass=0;
+      while(improved && pass<maxPasses){
+        improved=false; pass++;
+        for(let i=0;i<pairs.length;i++){
+          for(let j=i+1;j<pairs.length;j++){
+            const a=pairs[i], b=pairs[j];
+            const a1=a.A_ID, a2=a.B_ID, b1=b.A_ID, b2=b.B_ID;
+            const cur=(a.Score||S(a1,a2)) + (b.Score||S(b1,b2));
+            const o1=S(a1,b1)+S(a2,b2); // A–B1, A2–B2
+            const o2=S(a1,b2)+S(a2,b1); // A–B2, A2–B1
+            if(o1>cur+1e-9 || o2>cur+1e-9){
+              if(o1>=o2){
+                pairs[i]={A_ID:a1,B_ID:b1,Score:round2(S(a1,b1))};
+                pairs[j]={A_ID:a2,B_ID:b2,Score:round2(S(a2,b2))};
+              } else {
+                pairs[i]={A_ID:a1,B_ID:b2,Score:round2(S(a1,b2))};
+                pairs[j]={A_ID:a2,B_ID:b1,Score:round2(S(a2,b1))};
+              }
+              improved=true;
+            }
+          }
+        }
+      }
+      // refresh scores
+      for(const p of pairs){ p.Score=round2(S(p.A_ID,p.B_ID)); }
+      return pairs;
+    }
+
+    // ------------- Compute -------------
+    byId('computeBtn').addEventListener('click', ()=>{
+      if(loadedType!=='survey' || features.length<2){ setTips('Please import a valid survey CSV first.'); return; }
+      pairs = greedyMatch(features);
+      if(byId('improveToggle').checked) pairs = twoOptImprove(pairs, features, 3);
+      byId('exportBtn').disabled = pairs.length===0;
+      setTips('Matches computed. You can free‑swap, search, and export.');
+      render();
+    });
+
+    // ------------- Export -------------
+    byId('exportBtn').addEventListener('click', ()=>{
+      if(!pairs.length) return;
+      const header='A_ID,B_ID,Score\n';
+      const body=pairs.map(r=>`${r.A_ID},${r.B_ID},${r.Score}`).join('\n');
+      const blob=new Blob([header+body],{type:'text/csv;charset=utf-8;'});
+      const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='roommate_pairs_updated.csv'; a.click();
+    });
+
+    // ------------- Search -------------
+    byId('searchInput').addEventListener('input', (e)=>{ filterText=e.target.value.trim(); render(); });
+    byId('clearSearch').addEventListener('click', ()=>{ filterText=''; byId('searchInput').value=''; render(); });
+
+    // ------------- Render -------------
+    function render(){
+      const cards=byId('cards'); cards.innerHTML='';
+      const filtered = pairs.filter(r => !filterText || String(r.A_ID).includes(filterText) || String(r.B_ID).includes(filterText));
+      filtered.forEach(r=>{ const idx=pairs.indexOf(r); cards.appendChild(card(r,idx)); });
+      byId('summary').textContent = pairs.length ? `Pairs: ${pairs.length} | Total Score: ${round2(totalScore())}` : (loadedType==='survey' ? `Loaded ${features.length} students. Ready to compute.`: '');
+    }
+
+    function card(r, idx){
+      const el=document.createElement('div');
+      el.className='rounded-2xl bg-white border border-gray-200 shadow-sm p-4 flex flex-col gap-3';
+      el.innerHTML=`<div class="flex items-center justify-between"><div class="font-medium">Pair #${idx+1}</div><div class="text-xs text-gray-500">Score: ${r.Score}</div></div>`;
+      const row=document.createElement('div'); row.className='grid grid-cols-2 gap-2';
+      const a=chip(r.A_ID, idx, 'A'); const b=chip(r.B_ID, idx, 'B');
+      row.appendChild(box('Student A', a)); row.appendChild(box('Student B', b));
+      el.appendChild(row);
+      const actions=document.createElement('div'); actions.className='flex items-center gap-2';
+      const swapBtn=document.createElement('button'); swapBtn.textContent='Swap A ↔ B (within pair)'; swapBtn.className='px-3 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-sm'; swapBtn.onclick=()=>confirmSwap([{pairIdx:idx,which:'A'},{pairIdx:idx,which:'B'}]);
+      const clearBtn=document.createElement('button'); clearBtn.textContent='Clear selection'; clearBtn.className='px-3 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-sm'; clearBtn.onclick=()=>{ selection=[]; setTips('Selection cleared'); render(); };
+      actions.appendChild(swapBtn); actions.appendChild(clearBtn); el.appendChild(actions);
+      return el;
+    }
+
+    function box(label, child){ const d=document.createElement('div'); d.className='p-3 rounded-xl bg-gray-50 border border-gray-200'; const t=document.createElement('div'); t.className='text-xs text-gray-500 mb-1'; t.textContent=label; d.appendChild(t); d.appendChild(child); return d; }
+
+    function chip(label, pairIdx, which){
+      const b=document.createElement('button');
+      b.className='px-3 py-1 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-900 text-sm';
+      b.textContent=label; b.title='Click to select for free swap';
+      b.onclick=()=>toggleSelection({pairIdx, which}, b);
+      // set selected visual
+      if(selection.find(x=>x.pairIdx===pairIdx && x.which===which)) b.classList.add('chip-selected');
+      return b;
+    }
+
+    // ------------- Free Swap (across pairs) -------------
+    function toggleSelection(sel, btn){
+      const i = selection.findIndex(x => x.pairIdx===sel.pairIdx && x.which===sel.which);
+      if(i !== -1){ selection.splice(i,1); setTips('One selection removed'); render(); return; }
+      if(selection.length >= 2){ selection = [sel]; setTips('Restarted selection: pick another student'); render(); return; }
+      selection.push(sel);
+      if(selection.length === 2) confirmSwap(selection.slice()); else { setTips('Selected 1 student. Select one more to swap.'); render(); }
+    }
+
+    function confirmSwap([s1, s2]){
+      const r1=pairs[s1.pairIdx], r2=pairs[s2.pairIdx];
+      const n1=(s1.which==='A'? r1.A_ID : r1.B_ID);
+      const n2=(s2.which==='A'? r2.A_ID : r2.B_ID);
+      if(!window.confirm(`Confirm free swap to form pairs:\n\n[ ${n1} ] ↔ [ ${n2} ] ?\n\nThis will become ( ${s1.which==='A'?n1:r1.A_ID} – ${s2.which==='A'?n2:r2.A_ID} ) and ( ${s1.which==='A'?r1.B_ID:n1} – ${s2.which==='A'?r2.B_ID:n2} ).`)) return;
+
+      // Execute free swap: make A–C and B–D
+      if(s1.which==='A') r1.A_ID = n2; else r1.B_ID = n2;
+      if(s2.which==='A') r2.A_ID = n1; else r2.B_ID = n1;
+
+      // Re-score swapped pairs if we have features
+      if(byId('recalcAfterSwap').checked && features.length){
+        const M=new Map(features.map(o=>[o.id,o]));
+        const S=(x,y)=>scorePair(M.get(x),M.get(y));
+        r1.Score = round2(S(r1.A_ID, r1.B_ID));
+        r2.Score = round2(S(r2.A_ID, r2.B_ID));
+      }
+
+      selection=[]; setTips('Swap done.'); render();
+    }
+
+    // init
+    render();
+  </script>
+</body>
+</html>
