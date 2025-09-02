@@ -17,6 +17,10 @@ Basically, the process is as followed:
    &nbsp;
   ![style/result.png](style/result.png){:height="30%" width="30%"}
 
+- To make the matching result more accessible, we also make a website to show the result. Most importantly, it allows swap between pairs.
+  ![alt text](style/resultcsv.png){:height="20%" width="20%"}
+  ![alt text](style/website.png){:height="50%" width="50%"}
+
 
 ```bash
 # run build-prefs
@@ -28,6 +32,13 @@ pdm run python tools/build_prefs.py \
 
 # run gale-shapley
 pdm run python -m gale_shapley
+
+# run log_to_pairs to generate matching csv
+pdm run python tools/log_to_pairs.py \
+  --log logs/logs.log \
+  --sim logs/pairwise_similarity.csv \
+  --out logs/matching_for_ui.csv \
+  --missing-score nan
 ```
 ### Reminder
 - `realdata.csv` is not contained in this repo because of confidentity.
